@@ -129,11 +129,18 @@ jobs:
 
             # Соль для хеша IP — из Vault, не из gh-secrets и не из репо.
             export VAULT_ADDR=http://127.0.0.1:8200
-            SALT=$(VAULT_TOKEN="$VAULT_DEPLOY_TOKEN" vault kv get -field=ip_salt secret/f1-sim/api 2>/dev/null || true)
+            export VAULT_TOKEN="$VAULT_DEPLOY_TOKEN"
+            # Мёртвый токен иначе неотличим от пустого пути: деплой выпустил бы новую соль
+            # и обнулил хеши IP в leaderboard. Продление заодно отодвигает срок токена.
+            vault token renew > /dev/null || {
+              echo "Vault-токен деплоя не принят — перевыпусти VAULT_DEPLOY_TOKEN (docs/secrets.md)"; exit 1; }
+            SALT=$(vault kv get -field=ip_salt secret/f1-sim/api 2>/dev/null || true)
+            PREV_SALT=$(sudo sed -n 's/^F1SIM_IP_SALT=//p' /etc/f1-sim/env 2>/dev/null || true)
             if [ -z "$SALT" ]; then
-              SALT=$(openssl rand -hex 32)
-              VAULT_TOKEN="$VAULT_DEPLOY_TOKEN" vault kv put secret/f1-sim/api ip_salt="$SALT"
+              SALT=${PREV_SALT:-$(openssl rand -hex 32)}
+              vault kv put secret/f1-sim/api ip_salt="$SALT" > /dev/null
             fi
+            unset VAULT_TOKEN
             printf 'F1SIM_DB=/opt/f1-sim/data/leaderboard.db\nF1SIM_IP_SALT=%s\n' "$SALT" \
               | sudo tee /etc/f1-sim/env > /dev/null
             sudo chmod 600 /etc/f1-sim/env
