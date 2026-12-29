@@ -71,15 +71,12 @@ jobs:
 
       - name: Install static site, nginx vhost and API
         uses: appleboy/ssh-action@v1.2.5
-        env:
-          VAULT_DEPLOY_TOKEN: ${{ secrets.VAULT_DEPLOY_TOKEN }}
         with:
           host: ${{ secrets.VDS_HOST }}
           port: ${{ secrets.VDS_PORT }}
           username: ${{ secrets.VDS_USER }}
           key: ${{ secrets.VDS_SSH_KEY }}
           passphrase: ${{ secrets.VDS_SSH_PASSPHRASE }}
-          envs: VAULT_DEPLOY_TOKEN
           script: |
             set -e
             # В корне лендинг с выбором игры, игра — в подкаталоге /f1/.
@@ -128,19 +125,57 @@ jobs:
             sudo chmod 755 /opt/f1-sim/api/.venv/bin/*
 
             # Соль для хеша IP — из Vault, не из gh-secrets и не из репо.
+            DEGRADED_FLAG=/opt/f1-sim/.vault-degraded
+            rm -f "$DEGRADED_FLAG"
             export VAULT_ADDR=http://127.0.0.1:8200
-            export VAULT_TOKEN="$VAULT_DEPLOY_TOKEN"
-            # Мёртвый токен иначе неотличим от пустого пути: деплой выпустил бы новую соль
-            # и обнулил хеши IP в leaderboard. Продление заодно отодвигает срок токена.
-            vault token renew > /dev/null || {
-              echo "Vault-токен деплоя не принят — перевыпусти VAULT_DEPLOY_TOKEN (docs/secrets.md)"; exit 1; }
-            SALT=$(vault kv get -field=ip_salt secret/f1-sim/api 2>/dev/null || true)
-            PREV_SALT=$(sudo sed -n 's/^F1SIM_IP_SALT=//p' /etc/f1-sim/env 2>/dev/null || true)
-            if [ -z "$SALT" ]; then
-              SALT=${PREV_SALT:-$(openssl rand -hex 32)}
-              vault kv put secret/f1-sim/api ip_salt="$SALT" > /dev/null
+            ROLE_ID_FILE=/root/.config/f1-sim/vault-role-id
+            SECRET_ID_FILE=/root/.config/f1-sim/vault-secret-id
+            if [ ! -r "$ROLE_ID_FILE" ] || [ ! -r "$SECRET_ID_FILE" ]; then
+              echo "ERROR: нет файлов AppRole $ROLE_ID_FILE и $SECRET_ID_FILE (их кладёт infra)" >&2
+              exit 1
             fi
-            unset VAULT_TOKEN
+            # role_id и secret_id — через stdin: в argv их видно всему серверу.
+            VAULT_TOKEN=$(jq -n --rawfile r "$ROLE_ID_FILE" --rawfile s "$SECRET_ID_FILE" \
+                '{role_id: ($r | rtrimstr("\n")), secret_id: ($s | rtrimstr("\n"))}' \
+              | VAULT_TOKEN= vault write -field=token auth/approle/login - 2>/dev/null || true)
+            export VAULT_TOKEN
+            if [ -n "$VAULT_TOKEN" ]; then
+              trap 'vault token revoke -self >/dev/null 2>&1 || echo "::warning::vault token revoke -self не прошёл — токен AppRole истечёт сам через 15 минут"' EXIT
+            else
+              echo "::warning::вход AppRole не прошёл — Vault недоступен или role_id/secret_id неверны"
+              : > "$DEGRADED_FLAG"
+            fi
+            PREV_SALT=$(sudo sed -n 's/^F1SIM_IP_SALT=//p' /etc/f1-sim/env 2>/dev/null || true)
+            SALT=
+            if [ ! -f "$DEGRADED_FLAG" ]; then
+              SALT=$(vault kv get -field=ip_salt secret/f1-sim/api 2>/dev/null || true)
+              if [ -z "$SALT" ]; then
+                if vault kv get secret/f1-sim/api 2>&1 >/dev/null | grep -q 'No value found'; then
+                  SALT=${PREV_SALT:-$(openssl rand -hex 32)}
+                  printf '%s' "$SALT" | vault kv put secret/f1-sim/api ip_salt=- > /dev/null
+                else
+                  : > "$DEGRADED_FLAG"
+                fi
+              fi
+            fi
+            # Отказ Vault — не пустой путь: новая соль обнулила бы хеши IP в leaderboard.
+            [ -n "$SALT" ] || SALT=$PREV_SALT
+            [ -n "$SALT" ] || { echo "ERROR: соль не прочитана из Vault, и на сервере её нет" >&2; exit 1; }
+            # Неделю выкатка живёт на прежних значениях с предупреждением, дальше падает:
+            # иначе отказ Vault месяцами остаётся незамеченным.
+            DEGRADED_MARK=/opt/f1-sim/.vault-degraded-since
+            if [ -f "$DEGRADED_FLAG" ]; then
+              rm -f "$DEGRADED_FLAG"
+              [ -f "$DEGRADED_MARK" ] || date +%s > "$DEGRADED_MARK"
+              DAYS=$(( ( $(date +%s) - $(cat "$DEGRADED_MARK") ) / 86400 ))
+              if [ "$DAYS" -ge 7 ]; then
+                echo "ERROR: секреты не читаются из Vault уже $DAYS дн. — почини вход AppRole" >&2
+                exit 1
+              fi
+              echo "::warning::секреты не читаются из Vault $DAYS дн. Взяты прежние из /etc/f1-sim/env, ротация НЕ применяется. Через $(( 7 - DAYS )) дн. деплой начнёт падать."
+            else
+              rm -f "$DEGRADED_MARK"
+            fi
             printf 'F1SIM_DB=/opt/f1-sim/data/leaderboard.db\nF1SIM_IP_SALT=%s\n' "$SALT" \
               | sudo tee /etc/f1-sim/env > /dev/null
             sudo chmod 600 /etc/f1-sim/env
