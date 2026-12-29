@@ -152,7 +152,11 @@ jobs:
               if [ -z "$SALT" ]; then
                 if vault kv get secret/f1-sim/api 2>&1 >/dev/null | grep -q 'No value found'; then
                   SALT=${PREV_SALT:-$(openssl rand -hex 32)}
-                  printf '%s' "$SALT" | vault kv put secret/f1-sim/api ip_salt=- > /dev/null
+                  # Несохранённая соль в env разошлась бы с Vault: следующая выкатка выпустила бы другую.
+                  if ! printf '%s' "$SALT" | vault kv put secret/f1-sim/api ip_salt=- > /dev/null; then
+                    echo "ERROR: соль не записана в Vault — /etc/f1-sim/env не меняю" >&2
+                    exit 1
+                  fi
                 else
                   : > "$DEGRADED_FLAG"
                 fi
